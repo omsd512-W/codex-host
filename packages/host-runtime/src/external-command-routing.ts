@@ -6,9 +6,12 @@ import {
 import type { JsonObject } from "@codexhost/protocol-core";
 import {
   harnessCommandCatalogSchema,
+  restoreHarnessCommandMentions,
   type HarnessCommandCatalog,
   type HarnessCommandDescriptor,
 } from "@codexhost/shared-contracts";
+import { DelegationControlError } from "./delegation-types.js";
+import { isManualCompactionInvocation } from "./external-client-command.js";
 
 export class ExternalCommandError extends Error {
   constructor(
@@ -65,7 +68,11 @@ function matchCatalogCommand(
     .toSorted((left, right) => right.invocation.length - left.invocation.length)
     .find((command) => {
       if (commandText === command.invocation) return true;
-      return command.argumentMode === "text" && commandText.startsWith(`${command.invocation} `);
+      return (
+        command.argumentMode === "text" &&
+        commandText.startsWith(command.invocation) &&
+        /^\s/u.test(commandText.slice(command.invocation.length))
+      );
     });
   if (!matched) return null;
   const argumentText = commandText.slice(matched.invocation.length).trimStart();
@@ -104,4 +111,113 @@ export async function resolveExternalCommand(
     );
   }
   return matched;
+}
+
+export async function resolveManualCompactionCommand(
+  commands: NonNullable<HarnessSession["commands"]>,
+  text: string,
+): Promise<{ descriptor: HarnessCommandDescriptor; arguments?: JsonObject } | null> {
+  const commandText = text.trim();
+  const token = /^(\/[^\s/]+)(?:\s|$)/u.exec(commandText)?.[1];
+  if (!token || !isManualCompactionInvocation(token)) return null;
+  if (commands.staticCatalog) {
+    const builtIn = matchCatalogCommand(commands.staticCatalog, commandText);
+    if (builtIn && isManualCompactionInvocation(builtIn.descriptor.invocation)) return builtIn;
+  }
+  const catalog = await commands.list();
+  if (!catalog.ok)
+    throw new ExternalCommandError(-32073, catalog.error.message, true, catalog.error.code);
+  const matched = matchCatalogCommand(catalog.value, commandText);
+  return matched && isManualCompactionInvocation(matched.descriptor.invocation) ? matched : null;
+}
+
+export async function admitExternalInputCommand<T>(params: {
+  thread: {
+    readonly id: string;
+    readonly running: boolean;
+    readonly activeTurnId: unknown;
+    readonly admittingTurnId: unknown;
+  };
+  commands: NonNullable<HarnessSession["commands"]>;
+  text: string;
+  pendingRequests: Set<string>;
+  liveCatalogPending: (catalog: HarnessCommandCatalog) => boolean;
+  assertActive?: (() => void) | undefined;
+  beginTurn: () => Promise<T>;
+  beginCommand: (
+    descriptor: HarnessCommandDescriptor,
+    arguments_: JsonObject | undefined,
+  ) => Promise<T>;
+  isUnacceptedBusy: (error: unknown) => boolean;
+  isPassthroughError: (error: unknown) => boolean;
+  diagnose: (error: unknown) => void;
+  pauseFailedQueue: () => Promise<void>;
+}): Promise<T> {
+  params.pendingRequests.add(params.thread.id);
+  let busyRefusal = false;
+  try {
+    const command = await resolveExternalCommand(params.commands, params.text, {
+      liveCatalogPending: params.liveCatalogPending,
+    });
+    params.assertActive?.();
+    if (!command) {
+      params.pendingRequests.delete(params.thread.id);
+      return await params.beginTurn();
+    }
+    return await params.beginCommand(command.descriptor, command.arguments);
+  } catch (error) {
+    busyRefusal = params.isUnacceptedBusy(error);
+    if (error instanceof ExternalCommandError || params.isPassthroughError(error)) throw error;
+    params.diagnose(error);
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ExternalCommandError(-32073, `External Harness command failed: ${message}`);
+  } finally {
+    params.pendingRequests.delete(params.thread.id);
+    if (
+      !busyRefusal &&
+      !params.thread.running &&
+      !params.thread.activeTurnId &&
+      !params.thread.admittingTurnId
+    )
+      await params.pauseFailedQueue();
+  }
+}
+
+export async function tryStartDelegatedManualCompaction(
+  thread: {
+    readonly id: string;
+    readonly session: { readonly commands?: HarnessSession["commands"] };
+  },
+  text: string,
+  pendingRequests: Set<string>,
+  beginCommand: (
+    descriptor: HarnessCommandDescriptor,
+    arguments_: JsonObject | undefined,
+  ) => Promise<{ gate: { resolve(): void } }>,
+  onStarted: () => void,
+): Promise<boolean> {
+  if (!thread.session.commands) return false;
+  const commandText = restoreHarnessCommandMentions(text).trim();
+  const token = /^(\/[^\s/]+)(?:\s|$)/u.exec(commandText)?.[1];
+  if (!token || !isManualCompactionInvocation(token)) return false;
+  pendingRequests.add(thread.id);
+  try {
+    const command = await resolveManualCompactionCommand(thread.session.commands, commandText);
+    if (!command) return false;
+    const started = await beginCommand(command.descriptor, command.arguments);
+    onStarted();
+    started.gate.resolve();
+    return true;
+  } catch (error) {
+    if (error instanceof ExternalCommandError) {
+      if (error.code === -32070)
+        throw new DelegationControlError("HARNESS_NOT_FOUND", error.message);
+      if (error.code === -32072 || error.harnessErrorCode === "sessionBusy")
+        throw new DelegationControlError("THREAD_BUSY", error.message);
+      throw new DelegationControlError("DELEGATION_FAILED", error.message);
+    }
+    throw error;
+  } finally {
+    pendingRequests.delete(thread.id);
+  }
 }

@@ -24,7 +24,7 @@ import {
   StreamRegistry,
   type StreamHandler,
 } from "../src/transport.ts";
-import { ChSessions } from "../src/ch-sessions.ts";
+import { ChSessions, PEER_PROMPT_INCLUDE_TURN_ID } from "../src/ch-sessions.ts";
 import { createChHostClient, DesktopChHostClient } from "../src/ch-host-client.ts";
 import { nativeProjectRootOwners, projectGroupRoot } from "../src/ch-project-groups.ts";
 import { nativeProjectCommands } from "../src/ch-project-commands.ts";
@@ -1911,6 +1911,27 @@ it("binds local Web steer to the displayed Turn and a supporting external Host",
       },
     ],
   );
+
+  // When Host executes a stop-and-restart steer, Peer receives the replacement Turn ID.
+  const baseRequest = host.request.bind(host);
+  host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> => {
+    if (method === "turn/steer") return { turnId: "replacement-turn", delivery: "newTurn" } as T;
+    return baseRequest<T>(method, params);
+  };
+  const peerArgs: Record<PropertyKey, unknown> = {
+    request: {
+      sessionId: thread.id,
+      requestId: "peer-message",
+      content: [{ type: "text", text: "replace command turn" }],
+      mode: "steer",
+      expectedTurnId: "current-turn",
+    },
+    [PEER_PROMPT_INCLUDE_TURN_ID]: true,
+  };
+  assert.deepEqual(await rpc.dispatch("session/prompt", { args: peerArgs }), {
+    ok: true,
+    value: { accepted: true, turnId: "replacement-turn" },
+  });
 });
 
 it("shares one native history read across concurrent browser consumers", async (t) => {

@@ -426,10 +426,11 @@ import {
   nativeQueuedSubmission,
 } from "./external-thread-queue.js";
 import {
+  admitExternalInputCommand,
   ExternalCommandError,
   inspectLiveCommandCatalog,
   isExternalCommandCandidate,
-  resolveExternalCommand,
+  tryStartDelegatedManualCompaction,
 } from "./external-command-routing.js";
 import {
   isLiveCommandCatalog,
@@ -12941,14 +12942,33 @@ export class AppServerHost {
     beforeGroupStart?: () => void,
     automaticDelivery = false,
   ): Promise<void> {
-    if (!this.#externalAdapters.has(thread.harnessId)) {
+    if (!this.#externalAdapters.has(thread.harnessId))
       throw new DelegationControlError("HARNESS_NOT_FOUND", "Harness is unavailable");
-    }
-    if (this.#externalThreadBusy(thread)) {
+    if (this.#externalThreadBusy(thread) || this.#pendingExternalCommandRequests.has(thread.id))
       throw new DelegationControlError("THREAD_BUSY", "External Thread already has an active Turn");
-    }
     this.#options.productTelemetry?.recordHarness(thread.harnessId);
     const turnId = hostTurnIdSchema.parse(requestedTurnId);
+    const startCompact = (descriptor: HarnessCommandDescriptor, arguments_?: JsonObject) =>
+      this.#beginExternalCommand(
+        thread,
+        descriptor,
+        arguments_,
+        turnId,
+        sourceHostId,
+        undefined,
+        automaticDelivery,
+      );
+    if (
+      !beforeGroupStart &&
+      (await tryStartDelegatedManualCompaction(
+        thread,
+        text,
+        this.#pendingExternalCommandRequests,
+        startCompact,
+        () => this.#syncDelegatedThreadActivity(thread),
+      ))
+    )
+      return;
     const startedAtMs = Date.now();
     const projection: ProjectedTurn = {
       startedAtMs,
@@ -12975,42 +12995,35 @@ export class AppServerHost {
         (stored?.pendingInjectedText?.length ?? 0) > 0
           ? (await this.#repository.getThreadHandoff(thread.id))?.preview
           : undefined;
-      if (!this.#externalSessionAvailable(thread)) {
+      if (!this.#externalSessionAvailable(thread))
         throw new Error("External Harness Session is no longer available");
-      }
-      if (thread.running || thread.activeTurnId) {
+      if (thread.running || thread.activeTurnId)
         throw new DelegationControlError(
           "THREAD_BUSY",
           "External Thread already has an active Turn",
         );
-      }
       const injected = beforeGroupStart
         ? withRoleOnlyInjectedText(stored, text, { handoffPreview })
         : withInjectedText(stored, await this.#rewriteExternalDelegationMentions(text));
       if (
         (await this.#sharedHarnessDisabled(thread.harnessId)) ||
         !this.#externalAdapters.has(thread.harnessId)
-      ) {
+      )
         throw new DelegationControlError("HARNESS_NOT_FOUND", "Harness is unavailable");
-      }
       beforeGroupStart?.();
-      if (!beforeGroupStart && !automaticDelivery) {
-        this.#groups.clearStickyReply(thread.id);
-      }
+      if (!beforeGroupStart && !automaticDelivery) this.#groups.clearStickyReply(thread.id);
       const result = await thread.session.execute({
         type: "turn.start",
         turnId,
         input: [{ type: "text", text: injected.text }],
       });
       if (!result.ok) {
-        if (result.error.code === "sessionBusy") {
+        if (result.error.code === "sessionBusy")
           throw new DelegationControlError("THREAD_BUSY", result.error.message);
-        }
         throw new Error(result.error.message);
       }
-      if (!this.#externalSessionAvailable(thread) || this.#outputLoopStates.get(thread)?.ended) {
+      if (!this.#externalSessionAvailable(thread) || this.#outputLoopStates.get(thread)?.ended)
         throw new Error("External Harness Session is no longer available");
-      }
       if (thread.admittingTurnId === turnId) thread.admittingTurnId = null;
       thread.running = true;
       thread.activeTurnId = turnId;
@@ -13900,49 +13913,36 @@ export class AppServerHost {
       assertActive?.();
       return this.#beginExternalTurn(thread, text, turnOptions);
     }
-    this.#pendingExternalCommandRequests.add(thread.id);
-    let busyRefusal = false;
-    try {
-      const adapter = this.#externalAdapters.get(thread.harnessId);
-      const command = await resolveExternalCommand(commands, text, {
-        liveCatalogPending: (catalog) =>
-          adapter?.liveCommandCatalog === true &&
-          !isLiveCommandCatalog(catalog, adapter.commandCatalog ?? { commands: [] }),
-      });
-      assertActive?.();
-      if (!command) {
-        this.#pendingExternalCommandRequests.delete(thread.id);
-        return await this.#beginExternalTurn(thread, text, turnOptions);
-      }
-      return await this.#beginExternalCommand(
-        thread,
-        command.descriptor,
-        command.arguments,
-        undefined,
-        sourceHostId,
-        assertActive,
-        preserveGroupSticky,
-        clientUserMessageId,
-      );
-    } catch (error) {
-      busyRefusal = isUnacceptedSessionBusyError(error);
-      if (error instanceof ExternalCommandError || error instanceof ExternalSteerError) throw error;
-      this.#diagnose(error);
-      throw new ExternalCommandError(
-        -32073,
-        `External Harness command failed: ${errorMessage(error)}`,
-      );
-    } finally {
-      this.#pendingExternalCommandRequests.delete(thread.id);
-      if (
-        !busyRefusal &&
-        !thread.running &&
-        !thread.activeTurnId &&
-        !thread.admittingTurnId &&
-        this.#externalQueue.pause(thread.id, "failed")
-      )
-        await this.#publishExternalQueue(thread.id);
-    }
+    const adapter = this.#externalAdapters.get(thread.harnessId);
+    return admitExternalInputCommand({
+      thread,
+      commands,
+      text,
+      pendingRequests: this.#pendingExternalCommandRequests,
+      liveCatalogPending: (catalog) =>
+        adapter?.liveCommandCatalog === true &&
+        !isLiveCommandCatalog(catalog, adapter.commandCatalog ?? { commands: [] }),
+      assertActive,
+      beginTurn: () => this.#beginExternalTurn(thread, text, turnOptions),
+      beginCommand: (descriptor, arguments_) =>
+        this.#beginExternalCommand(
+          thread,
+          descriptor,
+          arguments_,
+          undefined,
+          sourceHostId,
+          assertActive,
+          preserveGroupSticky,
+          clientUserMessageId,
+        ),
+      isUnacceptedBusy: isUnacceptedSessionBusyError,
+      isPassthroughError: (error) => error instanceof ExternalSteerError,
+      diagnose: (error) => this.#diagnose(error),
+      pauseFailedQueue: async () => {
+        if (this.#externalQueue.pause(thread.id, "failed"))
+          await this.#publishExternalQueue(thread.id);
+      },
+    });
   }
 
   /** Apply context before native execution; a rejected start restores the prior identity. */

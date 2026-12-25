@@ -173,6 +173,18 @@ type CatalogRefresh = CatalogPage & {
  * replies can return the started `turnId` without altering the public Web `session/prompt`
  * `{ accepted: true }` response contract.
  */
+function acceptedTurnId(raw: unknown): string | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const turn =
+    typeof rec.turn === "object" && rec.turn !== null
+      ? (rec.turn as Record<string, unknown>)
+      : undefined;
+  if (typeof turn?.id === "string" && turn.id.length > 0) return turn.id;
+  if (typeof rec.turnId === "string" && rec.turnId.length > 0) return rec.turnId;
+  return undefined;
+}
+
 export const PEER_PROMPT_INCLUDE_TURN_ID = Symbol("codexhost.peerPromptIncludeTurnId");
 
 export class ChSessions {
@@ -4122,14 +4134,14 @@ export class ChSessions {
         throw new RpcError("session/busy", "Wait for Codex to confirm plan mode before sending.");
       let startedTurnId: string | undefined;
       if (steerTurnId) {
-        await this.host.request("turn/steer", {
+        const steeredRaw = await this.host.request("turn/steer", {
           threadId,
           expectedTurnId: steerTurnId,
           input,
           ...(owner.owner === "external" ? { [THREAD_STEER_STRICT_TARGET_PARAM]: true } : {}),
           ...(request.requestId ? { clientUserMessageId: request.requestId } : {}),
         });
-        startedTurnId = steerTurnId;
+        startedTurnId = acceptedTurnId(steeredRaw) ?? steerTurnId;
       } else {
         const startedRaw = await this.host.request("turn/start", {
           threadId,
@@ -4139,18 +4151,7 @@ export class ChSessions {
             : {}),
           ...(request.requestId ? { clientUserMessageId: request.requestId } : {}),
         });
-        if (typeof startedRaw === "object" && startedRaw !== null) {
-          const rec = startedRaw as Record<string, unknown>;
-          const turn =
-            typeof rec.turn === "object" && rec.turn !== null
-              ? (rec.turn as Record<string, unknown>)
-              : undefined;
-          if (typeof turn?.id === "string" && turn.id.length > 0) {
-            startedTurnId = turn.id;
-          } else if (typeof rec.turnId === "string" && rec.turnId.length > 0) {
-            startedTurnId = rec.turnId;
-          }
-        }
+        startedTurnId = acceptedTurnId(startedRaw);
       }
       if (startedTurnId) this.noteTurnSeen(threadId);
       // Record only accepted user submissions, including continuations of existing Threads.

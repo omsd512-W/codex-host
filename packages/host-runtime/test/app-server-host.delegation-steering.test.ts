@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { JsonObject } from "@codexhost/protocol-core";
 import type { HarnessSession, HostCommand } from "@codexhost/harness-adapter";
 import {
+  harnessCommandDescriptorSchema,
   harnessIdSchema,
   hostThreadIdSchema,
   THREAD_TREE_DETACH_METHOD,
@@ -1079,6 +1080,78 @@ describe("Delegation steering through CLI and Host", () => {
         message: expect.stringContaining("Close this Thread in the other client or process"),
         details: expect.objectContaining({ notStarted: true, writerConflict: true }),
       });
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("protects delegated /compact turns from steer cancellation while keeping normal native steering", async () => {
+    let api: DelegationControlApi | undefined;
+    const fixture = createFixture({
+      onDelegationApi: (value) => {
+        api = value;
+        return undefined;
+      },
+    });
+    fixture.adapter.supportsSteer = true;
+    const threadId = await startPiThread(fixture);
+    const session = fixture.adapter.sessions[0];
+    if (!api || !session) throw new Error("Missing Delegation API or Pi Session");
+    try {
+      const compactCommand = harnessCommandDescriptorSchema.parse({
+        id: "fake.compact",
+        invocation: "/compact",
+        label: "Compact",
+        argumentMode: "text",
+      });
+      let compactActive = false;
+      session.commands = {
+        staticCatalog: { commands: [compactCommand] },
+        list: async () => ({ ok: true, value: { commands: [compactCommand] } }),
+        execute: async ({ turnId }) => {
+          compactActive = true;
+          await session.execute({
+            type: "turn.start",
+            turnId,
+            input: [{ type: "text", text: "/compact" }],
+          });
+          return { ok: true, value: { turnId } };
+        },
+      };
+      (session as HarnessSession).readCapabilities = async () => ({
+        ...session.capabilities,
+        steer: !compactActive,
+      });
+
+      const compact = await api.send({ threadId, message: "/compact" });
+      await fixture.collector.waitFor((msg) => turnEvent(msg, "turn/started", compact.turnId));
+
+      const executeSpy = vi.spyOn(session, "execute");
+      await expect(
+        api.send({ threadId, message: "follow up during compact", steer: true }),
+      ).rejects.toMatchObject({
+        code: "DELEGATION_FAILED",
+        details: { notStarted: true },
+      });
+      expect(session.steers).toHaveLength(0);
+      expect(executeSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: "turn.cancel" }));
+
+      compactActive = false;
+      session.succeedTurn();
+      await fixture.collector.waitFor((msg) => turnEvent(msg, "turn/completed", compact.turnId));
+
+      // After compaction finishes, ordinary delegated turns keep native steering.
+      const normal = await api.send({ threadId, message: "normal turn" });
+      await fixture.collector.waitFor((msg) => turnEvent(msg, "turn/started", normal.turnId));
+      const steered = await api.send({ threadId, message: "steer ordinary turn", steer: true });
+      expect(steered.turnId).toBe(normal.turnId);
+      expect(session.steers).toEqual([
+        expect.objectContaining({
+          type: "turn.steer",
+          turnId: normal.turnId,
+          input: [{ type: "text", text: "steer ordinary turn" }],
+        }),
+      ]);
     } finally {
       await stopFixture(fixture);
     }
